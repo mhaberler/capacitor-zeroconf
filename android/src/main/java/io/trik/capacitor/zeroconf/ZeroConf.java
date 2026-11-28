@@ -23,6 +23,7 @@ import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -265,9 +266,68 @@ public class ZeroConf {
         private final Map<String, ZeroConfServiceWatchCallback> calls = new HashMap<>();
         private final Map<String, NsdManager.DiscoveryListener> discoveryListeners = new HashMap<>();
 
+        // Before Android 14, NsdManager resolves one service at a time and
+        // refuses a second with FAILURE_ALREADY_ACTIVE, so resolves queue here.
+        private final ArrayDeque<NsdServiceInfo> pending = new ArrayDeque<>();
+        private boolean resolving = false;
+
         public BrowserManager(NsdManager nsdManager, List<InetAddress> addresses, String hostname) {
             this.nsdManager = nsdManager;
             lock.acquire();
+        }
+
+        private void resolve(NsdServiceInfo service) {
+            synchronized (pending) {
+                pending.add(service);
+            }
+            next();
+        }
+
+        private void next() {
+            NsdServiceInfo service;
+            synchronized (pending) {
+                if (resolving || pending.isEmpty()) return;
+                service = pending.poll();
+                resolving = true;
+            }
+
+            // Resolve the service to get full details before sending callbacks
+            nsdManager.resolveService(
+                service,
+                new NsdManager.ResolveListener() {
+                    @Override
+                    public void onResolveFailed(NsdServiceInfo serviceInfo, int errorCode) {
+                        Log.e(TAG, "Resolve failed for: " + serviceInfo.getServiceName() + " Error: " + errorCode);
+                        // Still send the added callback even if resolve fails, but with limited info
+                        sendCallback(ZeroConfServiceWatchCallback.ADDED, serviceInfo);
+                        done();
+                    }
+
+                    @Override
+                    public void onServiceResolved(NsdServiceInfo serviceInfo) {
+                        Log.d(
+                            TAG,
+                            "Service resolved: " +
+                                serviceInfo.getServiceName() +
+                                ", Port: " +
+                                serviceInfo.getPort() +
+                                ", Host: " +
+                                (serviceInfo.getHost() != null ? serviceInfo.getHost().toString() : "null")
+                        );
+                        // Send both ADDED and RESOLVED callbacks with the resolved service info
+                        sendCallback(ZeroConfServiceWatchCallback.ADDED, serviceInfo);
+                        sendCallback(ZeroConfServiceWatchCallback.RESOLVED, serviceInfo);
+                        done();
+                    }
+                }
+            );
+        }
+
+        private void done() {
+            synchronized (pending) {
+                resolving = false;
+            }
+            next();
         }
 
         private void watch(String type, String domain, ZeroConfServiceWatchCallback callback) {
@@ -285,40 +345,15 @@ public class ZeroConf {
                 @Override
                 public void onServiceFound(NsdServiceInfo service) {
                     Log.d(TAG, "Service found: " + service.getServiceName());
-
-                    // Resolve the service to get full details before sending callbacks
-                    nsdManager.resolveService(
-                        service,
-                        new NsdManager.ResolveListener() {
-                            @Override
-                            public void onResolveFailed(NsdServiceInfo serviceInfo, int errorCode) {
-                                Log.e(TAG, "Resolve failed for: " + serviceInfo.getServiceName() + " Error: " + errorCode);
-                                // Still send the added callback even if resolve fails, but with limited info
-                                sendCallback(ZeroConfServiceWatchCallback.ADDED, serviceInfo);
-                            }
-
-                            @Override
-                            public void onServiceResolved(NsdServiceInfo serviceInfo) {
-                                Log.d(
-                                    TAG,
-                                    "Service resolved: " +
-                                        serviceInfo.getServiceName() +
-                                        ", Port: " +
-                                        serviceInfo.getPort() +
-                                        ", Host: " +
-                                        (serviceInfo.getHost() != null ? serviceInfo.getHost().toString() : "null")
-                                );
-                                // Send both ADDED and RESOLVED callbacks with the resolved service info
-                                sendCallback(ZeroConfServiceWatchCallback.ADDED, serviceInfo);
-                                sendCallback(ZeroConfServiceWatchCallback.RESOLVED, serviceInfo);
-                            }
-                        }
-                    );
+                    resolve(service);
                 }
 
                 @Override
                 public void onServiceLost(NsdServiceInfo service) {
                     Log.d(TAG, "Service lost: " + service.getServiceName());
+                    synchronized (pending) {
+                        pending.removeIf((it) -> it.getServiceName().equals(service.getServiceName()));
+                    }
                     sendCallback(ZeroConfServiceWatchCallback.REMOVED, service);
                 }
 
@@ -356,6 +391,9 @@ public class ZeroConf {
         private void close() {
             lock.release();
             calls.clear();
+            synchronized (pending) {
+                pending.clear();
+            }
 
             for (NsdManager.DiscoveryListener listener : discoveryListeners.values()) {
                 try {
